@@ -2,3 +2,13 @@
 .venv/
 venv/
 ENV/__pycache__/
+
+# Generated IPC target files (large, rebuild with test_scripts/make_ipc_targets.py)
+ipc_targets/
+
+# Office lock files (exist only while a document is open)
+~$*
+
+# Python bytecode
+__pycache__/
+*.pyc

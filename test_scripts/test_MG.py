@@ -5,7 +5,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from utilities.generate import generate_mackey_glass
 import matplotlib.pyplot as plt
 
-x = generate_mackey_glass(2000,tau=50,dt=1)[1500:]
+x = generate_mackey_glass(300,tau=17,dt=1)
 
 
 plt.plot(x)

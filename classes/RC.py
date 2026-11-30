@@ -12,7 +12,8 @@ import json
 
 from enum import Enum
 from scipy.special import eval_legendre
-from itertools import combinations
+from itertools import combinations, chain
+from math import comb
 
 from utilities.save import json_converter
 from utilities.inversion import invert,RegType
@@ -41,6 +42,8 @@ class RC(ABC):
     predictions: np.ndarray | None = field(default=None, init=False)
     test_targets: np.ndarray | None = field(default=None, init=False)
     W: np.ndarray | None = field(default=None, init=False)
+    #Per-degree summary of the per-target shuffle floors from the last evaluate_ipc_from_saved(shuffle_threshold=True)
+    ipc_noise_floor: dict | None = field(default=None, init=False)
 
     
     def __post_init__(self):
@@ -322,9 +325,313 @@ class RC(ABC):
         
 
         return float(total_cap), capacity_dict
-    
+
+    @staticmethod
+    def save_ipc_targets(file_path: str,
+                         data_size: int = 5000,
+                         d_max: int = 5,
+                         tau_max: int = 100,
+                         seed: int = 0,
+                         shuffle_seed: int | None = None) -> str:
+        """
+        Precompute everything evaluate_IPC needs to build its target functions and save it to a .npz file.
+
+        The target values themselves are not stored: for tau_max=100, d_max=5 there are ~92M targets, so storing
+        each one as a length-T series would take terabytes. Instead this saves the recipe, which is all a target is:
+            u                 : the random input sequence (uniform on [-1, 1]) that the reservoir is driven with
+            legendre          : (d_max, data_size) table, legendre[d-1, t] = normalized P_d(u[t])
+            delays_n{n}       : (C(tau_max, n), n) every set of n distinct delays in 1..tau_max, sorted
+            perms_D{D}_n{n}   : (num_perms, n) every ordered way to split degree D across n delays
+            shuffle_seed      : seed for evaluate_ipc_from_saved(shuffle_threshold=True, n_shuffles=N), so every
+                                reservoir scored against this file gets the same random shuffles
+        Target (D, perm, delays) = prod_j legendre[perm[j]-1, t - delays[j]], enumerated in the same order as
+        evaluate_IPC. Load it with evaluate_ipc_from_saved.
+
+        The shuffle noise floors are not stored here: they depend on the reservoir's feature matrix, so they are
+        computed when a reservoir is evaluated (see floors_path in evaluate_ipc_from_saved).
+
+        This method does not use any reservoir, so call it on the class: RC.save_ipc_targets(...)
+        """
+        if tau_max > np.iinfo(np.uint16).max:
+            raise ValueError(f"tau_max must be <= {np.iinfo(np.uint16).max}, got {tau_max}")
+        delay_dtype = np.uint8 if tau_max <= np.iinfo(np.uint8).max else np.uint16
+
+        rng = np.random.default_rng(seed)
+        u = rng.uniform(-1.0, 1.0, size=data_size)
+
+        arrays = {
+            "u": u,
+            "legendre": np.stack([_legendre_norm(d, u) for d in range(1, d_max + 1)]),
+            "data_size": np.int64(data_size),
+            "d_max": np.int64(d_max),
+            "tau_max": np.int64(tau_max),
+            "seed": np.int64(seed),
+            "shuffle_seed": np.int64(seed + 1 if shuffle_seed is None else shuffle_seed),
+        }
+
+        # Delay sets only depend on n (number of factors), so store each once and reuse it for every degree
+        num_targets = 0
+        for n in range(1, d_max + 1):
+            count = comb(tau_max, n)
+            print(f"Building {count} delay sets with {n} distinct delays...")
+            flat = np.fromiter(chain.from_iterable(combinations(range(1, tau_max + 1), n)),
+                               dtype=delay_dtype, count=count * n)
+            arrays[f"delays_n{n}"] = flat.reshape(count, n)
+
+        for D in range(1, d_max + 1):
+            num_D = 0
+            for n in range(1, D + 1):
+                perms = np.array(list(_ipc_compositions(n, D)), dtype=np.uint8).reshape(-1, n)
+                arrays[f"perms_D{D}_n{n}"] = perms
+                num_D += len(perms) * len(arrays[f"delays_n{n}"])
+            print(f"Degree {D}: {num_D} target functions")
+            num_targets += num_D
+
+        directory = os.path.dirname(os.path.abspath(file_path))
+        os.makedirs(directory, exist_ok=True)
+        np.savez(file_path, **arrays)
+        if not file_path.endswith(".npz"):
+            file_path += ".npz"   # np.savez appends the extension
+        print(f"Saved recipes for {num_targets} target functions to {file_path}")
+        return file_path
+
+    def evaluate_ipc_from_saved(self,
+                                file_path: str,
+                                d_max: int | None = None,
+                                tau_max: int | None = None,
+                                threshold: float = 1e-3,
+                                chunk_size: int = 4096,
+                                shuffle_threshold: bool = False,
+                                n_shuffles: int | None = None,
+                                floors_path: str | None = None,
+                                shuffle_mode: str = "threshold") -> tuple[float, dict]:
+        """
+        Same result as evaluate_IPC, but driven by the input sequence and target recipes saved by save_ipc_targets.
+
+        The reservoir is simulated once on the saved u. Targets are then built in chunks from the saved Legendre
+        table and scored against the least-squares (pinv) fit, so memory stays bounded no matter how many there are.
+        d_max / tau_max may be smaller than the saved values to evaluate a subset (None = use the saved values).
+        Returns (total_capacity, capacity_dict) in the same format as evaluate_IPC, so plot_ipc_by_degree works.
+
+        Noise floor:
+            shuffle_threshold=False: capacities below max(threshold, 3 * K / T_eff) are dropped (same as evaluate_IPC).
+            shuffle_threshold=True : every target gets its own floor, the average capacity of that same target after
+                shuffling it in time (which destroys any relation to the input). How the floor is used:
+                    shuffle_mode="threshold": keep c if c >= max(threshold, floor)  (keeps ~half of pure noise)
+                    shuffle_mode="subtract" : keep c - floor if c - floor > threshold (removes the chance capacity
+                                              every target picks up, ~rank/T_eff, before summing)
+                Either way self.ipc_noise_floor[D]["unbiased_sum"] is sum(c - floor) over ALL degree-D targets,
+                negatives included: an estimate of the true degree-D capacity with the chance part removed on average.
+                    n_shuffles=None : exact average over all possible shuffles, in closed form (no extra cost)
+                    n_shuffles=N    : average over N random shuffles of each target (N times slower; seeded by the
+                                      file's shuffle_seed). Agrees with the exact value up to sampling noise.
+                Per-degree summaries of the floors are stored on the reservoir as self.ipc_noise_floor.
+                floors_path: if given, the per-target floors are saved there (.npz, float32, one array per degree in
+                target order). They depend on the reservoir, so they are saved per reservoir, not in the targets file.
+            Note: a target's average shuffled capacity is ~rank/T_eff, and roughly half of pure-noise targets score
+            above their own average, so with millions of targets this floor lets a lot of chance capacity through.
+        """
+
+        with np.load(file_path) as saved:
+            saved_d_max = int(saved["d_max"])
+            saved_tau_max = int(saved["tau_max"])
+            d_max = saved_d_max if d_max is None else d_max
+            tau_max = saved_tau_max if tau_max is None else tau_max
+            if d_max > saved_d_max or tau_max > saved_tau_max:
+                raise ValueError(
+                    f"Requested d_max={d_max}, tau_max={tau_max} but {file_path} only holds "
+                    f"d_max={saved_d_max}, tau_max={saved_tau_max}"
+                )
+
+            u = saved["u"]
+            legendre = saved["legendre"]
+
+            print(f"Simulating {len(u)} data points into the reservoir...")
+            raw = np.asarray(self.simulate_data(u, is_train=False))
+            X = raw[:, self.washout:].T                     # (T_eff, K)
+            T_eff, K = X.shape
+
+            noise_floor = K / T_eff
+            effective_threshold = max(threshold, 3 * noise_floor)
+
+            start = self.output_offset + self.washout
+            if start < tau_max:
+                raise ValueError(
+                    f"washout + output_offset ({start}) must be >= tau_max ({tau_max}) to build lagged targets"
+                )
+            if start + T_eff != len(u):
+                raise RuntimeError(
+                    f"simulate_data returned {raw.shape[1]} columns for {len(u)} inputs, "
+                    f"expected {len(u) - self.output_offset} (output_offset = {self.output_offset})"
+                )
+
+            # lagged[d, tau] = normalized P_d(u) delayed by tau and aligned with the rows of X (row 0 of lagged[0] is unused)
+            lagged = np.zeros((d_max + 1, tau_max + 1, T_eff))
+            for d in range(1, d_max + 1):
+                for tau in range(1, tau_max + 1):
+                    lagged[d, tau] = legendre[d - 1, start - tau: start - tau + T_eff]
+
+            # Orthonormal basis of X's column space. The least-squares fit of a target z is its projection onto
+            # this basis, so mse = (|z|^2 - |U^T z|^2) / T_eff with no need to form the prediction.
+            # Directions with singular values below numpy's matrix_rank tolerance are numerical noise and dropped
+            # (np.linalg.pinv's default 1e-15 cutoff keeps them, which can make evaluate_IPC unstable when the
+            # features are nearly degenerate; otherwise the two give the same capacities).
+            U, s, _ = np.linalg.svd(X, full_matrices=False)
+            tol = s.max(initial=0.0) * max(X.shape) * np.finfo(X.dtype).eps
+            U = U[:, s > tol]
+            print(f"Feature matrix rank {U.shape[1]} of {K} features")
+
+            def score(z):
+                """Capacity of each row of z (targets x time); 0 for constant targets."""
+                sum_sq = np.einsum("ij,ij->i", z, z)
+                mean = z.mean(axis=1)
+                var_z = sum_sq / T_eff - mean ** 2
+                proj = z @ U
+                proj_sq = np.einsum("ij,ij->i", proj, proj)
+                mse = np.maximum(sum_sq - proj_sq, 0.0) / T_eff
+                c = np.zeros(len(z))
+                valid = var_z > 0
+                c[valid] = np.maximum(0.0, 1.0 - mse[valid] / var_z[valid])
+                return c
+
+            def build(perm, block, out):
+                """Fill out[i] with the target for degree split perm and delay set block[i]."""
+                np.copyto(out, lagged[perm[0], block[:, 0]])
+                for j in range(1, len(perm)):
+                    out *= lagged[perm[j], block[:, j]]
+                return out
+
+            # Delay sets and degree splits for each (D, n), restricted to the requested tau_max
+            groups = {}
+            for D in range(1, d_max + 1):
+                for n in range(1, D + 1):
+                    delays = saved[f"delays_n{n}"]
+                    if tau_max < saved_tau_max:
+                        # Rows are sorted within each delay set, so the last column is the largest delay.
+                        # Filtering keeps evaluate_IPC's lexicographic order.
+                        delays = delays[delays[:, -1] <= tau_max]
+                    groups[D, n] = (saved[f"perms_D{D}_n{n}"], delays)
+
+            rank = U.shape[1]
+            ones_proj = U.T @ np.ones(T_eff)
+            ones_sq = float(ones_proj @ ones_proj)   # |U^T 1|^2, how much of the constant lies in the feature space
+
+            def exact_shuffle_floor(z):
+                """
+                Average capacity of each row of z over all T_eff! time shuffles, in closed form.
+                Under a uniformly random permutation, E[pi(z) pi(z)^T] = a*I + b*11^T with
+                b = (T mu^2 - m) / (T - 1), a = m - b  (m = mean of z^2, mu = mean of z), so
+                E|U^T pi(z)|^2 = a * rank + b * |U^T 1|^2. Shuffling keeps |z|^2 and var(z), which gives E[capacity].
+                """
+                sum_sq = np.einsum("ij,ij->i", z, z)
+                mu = z.mean(axis=1)
+                m = sum_sq / T_eff
+                var_z = m - mu ** 2
+                b = (T_eff * mu ** 2 - m) / (T_eff - 1)
+                expected_proj_sq = (m - b) * rank + b * ones_sq
+                floor = np.zeros(len(z))
+                valid = var_z > 0
+                floor[valid] = np.maximum(0.0, 1.0 - (sum_sq[valid] - expected_proj_sq[valid]) / T_eff / var_z[valid])
+                return floor
+
+            if shuffle_threshold:
+                shuffle_seed = int(saved["shuffle_seed"]) if "shuffle_seed" in saved else int(saved["seed"]) + 1
+                rng = np.random.default_rng(shuffle_seed)
+                if shuffle_mode not in ("threshold", "subtract"):
+                    raise ValueError(f"shuffle_mode must be 'threshold' or 'subtract', got {shuffle_mode!r}")
+                method = "exact" if n_shuffles is None else f"{n_shuffles} shuffles per target"
+                print(f"Noise floor: each target's own average shuffled capacity ({method}), mode = {shuffle_mode}")
+                self.ipc_noise_floor = {}
+            saved_floors = {}
+
+            capacity_dict = {D: [[], 0.0, 0, 0] for D in range(1, d_max + 1)}
+            Z = np.empty((chunk_size, T_eff))
+            for D in range(1, d_max + 1):
+                print(f"Calculating capacities for degree {D}")
+                floors_D = []
+                unbiased_D = 0.0
+                for n in range(1, D + 1):
+                    perms, delays = groups[D, n]
+                    capacity_dict[D][2] += len(perms) * len(delays)
+
+                    for perm in perms:
+                        for lo in range(0, len(delays), chunk_size):
+                            block = delays[lo:lo + chunk_size]
+                            z = build(perm, block, Z[:len(block)])
+                            c = score(z)
+
+                            if shuffle_threshold:
+                                if n_shuffles is None:
+                                    floor = exact_shuffle_floor(z)
+                                else:
+                                    floor = np.zeros(len(block))
+                                    for _ in range(n_shuffles):
+                                        floor += score(rng.permuted(z, axis=1))   # each row shuffled independently
+                                    floor /= n_shuffles
+                                floors_D.append(floor.astype(np.float32))
+                                nonconstant = c > 0
+                                unbiased_D += float(np.sum((c - floor)[nonconstant]))
+                                if shuffle_mode == "subtract":
+                                    corrected = c - floor
+                                    kept = corrected[(corrected > threshold) & nonconstant]
+                                else:
+                                    kept = c[(c >= np.maximum(threshold, floor)) & nonconstant]
+                            else:
+                                # Constant targets score 0 and are never counted (matches evaluate_IPC)
+                                kept = c[(c >= effective_threshold) & (c > 0)]
+                            capacity_dict[D][3] += len(kept)
+                            capacity_dict[D][0].extend(kept.tolist())
+
+                if shuffle_threshold:
+                    floors_D = np.concatenate(floors_D) if floors_D else np.zeros(0, dtype=np.float32)
+                    self.ipc_noise_floor[D] = {
+                        "method": method,
+                        "mode": shuffle_mode,
+                        "mean_floor": float(floors_D.mean()) if floors_D.size else 0.0,
+                        "min_floor": float(floors_D.min()) if floors_D.size else 0.0,
+                        "max_floor": float(floors_D.max()) if floors_D.size else 0.0,
+                        "unbiased_sum": unbiased_D,
+                    }
+                    print(f"  degree {D} per-target floors: mean {self.ipc_noise_floor[D]['mean_floor']:.5f}, "
+                          f"range [{self.ipc_noise_floor[D]['min_floor']:.5f}, {self.ipc_noise_floor[D]['max_floor']:.5f}], "
+                          f"sum(c - floor) over all targets {unbiased_D:.3f}")
+                    if floors_path is not None:
+                        saved_floors[f"floors_D{D}"] = floors_D
+
+        if shuffle_threshold and floors_path is not None:
+            # Per-target floors in the same order as the targets (degree D, then n, perm, delay set)
+            directory = os.path.dirname(os.path.abspath(floors_path))
+            os.makedirs(directory, exist_ok=True)
+            np.savez(floors_path, d_max=np.int64(d_max), tau_max=np.int64(tau_max), rank=np.int64(rank),
+                     T_eff=np.int64(T_eff), targets_file=np.array(os.path.abspath(file_path)), **saved_floors)
+            print(f"Saved per-target shuffle floors to {floors_path}")
+
+        total_cap = 0.0
+        for value in capacity_dict.values():
+            value[1] = max(value[0], default=0.0)
+            total_cap += float(np.sum(value[0]))
+
+        return total_cap, capacity_dict
+
 
 #Helper functions
+def _ipc_compositions(n, target, current_path=None):
+    """Ordered compositions of target into n positive integers (same order as evaluate_IPC's find_permutations)."""
+    if current_path is None:
+        current_path = []
+    if len(current_path) == n - 1:
+        if target >= 1:
+            yield current_path + [target]
+        return
+    for i in range(1, target - (n - 1 - len(current_path)) + 1):
+        yield from _ipc_compositions(n, target - i, current_path + [i])
+
+
+def _legendre_norm(degree, x):
+    """Orthonormal Legendre polynomial P_n(x) with unit variance for x uniform on [-1, 1]."""
+    return np.sqrt(2 * degree + 1) * eval_legendre(degree, x)
+
+
 def plot_ipc_by_degree(capacity_dict, 
                        total_capacity:float=0.0, 
                        figsize=(10, 4.5), 

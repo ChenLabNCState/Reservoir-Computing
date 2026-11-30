@@ -1,0 +1,31 @@
+{
+    "washout": 20,
+    "window_size": 20,
+    "delay": 1,
+    "is_trained": true,
+    "dynamics_data": [],
+    "predictions": "Big Array with shape = (210,)",
+    "test_targets": "Big Array with shape = (210,)",
+    "W": "Big Array with shape = (4,)",
+    "ipc_noise_floor": null,
+    "N": 3,
+    "H_interaction": "<QuTiP Qobj: dims=[[3], [3]], type=oper>",
+    "collapse_ops": [
+        "<QuTiP Qobj: dims=[[3], [3]], type=oper>"
+    ],
+    "measurement_ops": [
+        "<QuTiP Qobj: dims=[[3], [3]], type=oper>",
+        "<QuTiP Qobj: dims=[[3], [3]], type=oper>",
+        "<QuTiP Qobj: dims=[[3], [3]], type=oper>"
+    ],
+    "initial_state": "<QuTiP Qobj: dims=[[3], [1]], type=ket>",
+    "H_base": "<QuTiP Qobj: dims=[[3], [3]], type=oper>",
+    "subspace_dim": 0,
+    "pulse_duration": 0.1,
+    "pulse_time_steps": 2,
+    "subspace_norm_threshold": 1e-09,
+    "n_jobs": 8,
+    "min_parallel_windows": 200,
+    "postselect_projector": "<QuTiP Qobj: dims=[[3], [3]], type=oper>",
+    "postselect": false
+}

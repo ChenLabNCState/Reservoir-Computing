@@ -8,6 +8,28 @@ import qutip as qt
 from dataclasses import dataclass, field, asdict
 from abc import ABC, abstractmethod
 from classes.RC import RCTimeSeries,RCClassification,RC
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+
+
+def _available_cpus() -> int:
+    """CPUs this process may use (respects cluster/affinity limits, e.g. a SLURM job given 4 of 64 cores)."""
+    if hasattr(os, "process_cpu_count"):          # Python 3.13+
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):          # Linux
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+
+#Worker-side helpers for QRC._simulate_windows. They live at module level so worker processes can import them.
+_worker_reservoir = None
+
+def _init_window_worker(reservoir):
+    global _worker_reservoir
+    _worker_reservoir = reservoir
+
+def _simulate_window_chunk(windows):
+    return np.array([_worker_reservoir._simulate_window(w) for w in windows])
 
 @dataclass(kw_only=True)
 class QRC(RC):
@@ -27,6 +49,14 @@ class QRC(RC):
     pulse_duration:float  = field(default=.1,init=True)
     pulse_time_steps: int = field(default=50,init=True)
     subspace_norm_threshold: float = 1e-9
+
+    #Worker processes used by simulate_data. 1 = serial (default), -1 = all CPU cores.
+    #Windows are independent (each starts from initial_state), so results are identical to serial.
+    #On Windows the calling script MUST put its top-level code under `if __name__ == "__main__":`,
+    #otherwise every worker re-runs that script when it starts.
+    n_jobs: int = 1
+    #Inputs with fewer windows than this are always simulated serially (pool startup costs a few seconds)
+    min_parallel_windows: int = 200
 
 
 
@@ -81,6 +111,34 @@ class QRC(RC):
         features= np.array([1]+ [qt.expect(op, state=state) for op in self.measurement_ops])
         
         return features
+
+    def _simulate_windows(self, time_series) -> np.ndarray:
+        """
+        Features for every full window of time_series, shape (n_features, n_windows).
+        Column i comes from window time_series[i : i + window_size]. Runs in parallel when n_jobs != 1.
+        """
+        time_series = np.asarray(time_series)
+        n_windows = len(time_series) - self.window_size + 1
+        if n_windows <= 0:
+            return np.zeros((len(self.measurement_ops) + 1, 0))
+        windows = [time_series[i:i + self.window_size] for i in range(n_windows)]
+
+        n_jobs = _available_cpus() if self.n_jobs == -1 else self.n_jobs
+        n_jobs = min(n_jobs, n_windows)
+        if n_jobs <= 1 or n_windows < self.min_parallel_windows:
+            return np.array([self._simulate_window(w) for w in windows]).T
+
+        # Contiguous chunks, several per worker so they finish at about the same time.
+        # Each worker gets a copy of this reservoir once (initializer), then only window data per chunk.
+        n_chunks = min(n_windows, 4 * n_jobs)
+        bounds = np.linspace(0, n_windows, n_chunks + 1).astype(int)
+        chunks = [windows[a:b] for a, b in zip(bounds[:-1], bounds[1:])]
+        # "spawn" (fresh interpreter per worker) on every OS, so Linux/macOS/Windows behave the same and Linux
+        # avoids fork()ing a process whose BLAS/numpy threads are already running (can deadlock)
+        with ProcessPoolExecutor(max_workers=n_jobs, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_init_window_worker, initargs=(self,)) as pool:
+            results = list(pool.map(_simulate_window_chunk, chunks))   # map keeps chunk order
+        return np.concatenate(results, axis=0).T
 
     def simulate_window_dynamics(self, window_data):
         """Run one window and return the full time trace of each measurement operator.
@@ -173,16 +231,8 @@ class QRCTimeSeries(RCTimeSeries,QRC):
 
     #Returns results vector of dimension len(time_series) - window_size + 1 (one column per full window)
     def simulate_data(self,time_series,is_train:bool,plot_dynamics:bool = True) -> np.ndarray:
-        features = []
-
-        for window_index in range(0,len(time_series)-self.window_size+1):
-            window = time_series[window_index:window_index + self.window_size]
-            window_features = self._simulate_window(window)
-            features.append(window_features)
-
-        results = np.array(features).T
-
-        return  results
+        #One column per full window, run in parallel across windows when n_jobs != 1
+        return self._simulate_windows(time_series)
 
 
 @dataclass(kw_only=True)
@@ -195,16 +245,8 @@ class QRCClassification(RCClassification,QRC):
 
     
     def simulate_data(self,time_series,is_train:bool,save_dynamics:bool = False):
-        all_probabilities = []
-
-        for window_index in range(len(time_series) - self.window_size + 1):
-            window = time_series[window_index:window_index + self.window_size]
-            window_probabilites = self._simulate_window(window)
-            all_probabilities.append(window_probabilites)
-
-        results = np.array(all_probabilities).T
-
-        return  results
+        #One column per full window, run in parallel across windows when n_jobs != 1
+        return self._simulate_windows(time_series)
 
 
 # @dataclass(kw_only=True)

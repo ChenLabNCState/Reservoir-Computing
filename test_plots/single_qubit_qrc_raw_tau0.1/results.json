@@ -1,0 +1,92 @@
+{
+    "settings": {
+        "POSTSELECT": false,
+        "OMEGA": 1.0,
+        "GAMMA_EP": 2.0,
+        "ENCODING": "amplitude",
+        "INPUT_SCALE": 0.5,
+        "PULSE_DURATION": 0.1,
+        "WINDOW_SIZE": 20,
+        "WASHOUT": 20,
+        "D_MAX": 4,
+        "TAU_MAX": 20,
+        "MG_LENGTH": 1000,
+        "MG_DELAY": 1,
+        "MG_RANGE": [
+            -1.0,
+            1.0
+        ]
+    },
+    "results": [
+        {
+            "gamma_ratio": 0.5,
+            "gamma": 1.0,
+            "regime": "below EP",
+            "nrmse": 0.6823282502963341,
+            "ipc_total": 1.7743882485139713,
+            "ipc_per_degree": {
+                "1": 1.6223393938272337,
+                "2": 0.04180473530974793,
+                "3": 0.03753286394149746,
+                "4": 0.07271125543549228
+            },
+            "mean_window_success_probability": 0.6788324470771748
+        },
+        {
+            "gamma_ratio": 0.75,
+            "gamma": 1.5,
+            "regime": "below EP",
+            "nrmse": 0.5476847883830243,
+            "ipc_total": 1.786684253671671,
+            "ipc_per_degree": {
+                "1": 1.6645551175342606,
+                "2": 0.011113611793912348,
+                "3": 0.03506361074487496,
+                "4": 0.07595191359862319
+            },
+            "mean_window_success_probability": 0.6371015397780895
+        },
+        {
+            "gamma_ratio": 1.0,
+            "gamma": 2.0,
+            "regime": "EP",
+            "nrmse": 0.46604311877990434,
+            "ipc_total": 1.7821640610263652,
+            "ipc_per_degree": {
+                "1": 1.665339641717591,
+                "2": 0.0027475672821696273,
+                "3": 0.034788876661292045,
+                "4": 0.07928797536531262
+            },
+            "mean_window_success_probability": 0.6259662065735986
+        },
+        {
+            "gamma_ratio": 1.25,
+            "gamma": 2.5,
+            "regime": "above EP",
+            "nrmse": 0.41301812696756224,
+            "ipc_total": 1.7710734708051756,
+            "ipc_per_degree": {
+                "1": 1.6517330558544474,
+                "2": 0.002551921692977688,
+                "3": 0.03455904637447449,
+                "4": 0.08222944688327594
+            },
+            "mean_window_success_probability": 0.6302493342310538
+        },
+        {
+            "gamma_ratio": 1.5,
+            "gamma": 3.0,
+            "regime": "above EP",
+            "nrmse": 0.3757082968696181,
+            "ipc_total": 1.7513170746827527,
+            "ipc_per_degree": {
+                "1": 1.6319095064611289,
+                "2": 0.002444257867178279,
+                "3": 0.03702786802812519,
+                "4": 0.07993544232632022
+            },
+            "mean_window_success_probability": 0.6420065855918929
+        }
+    ]
+}

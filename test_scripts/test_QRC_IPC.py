@@ -385,16 +385,30 @@ def run_delay_sweep(delay_min,delay_max,step=5,kappa = 2.7):
 
 qubit = create_qubit(washout=100)
 fock = create_fock(washout = 100)
+
+# chain = create_multiqubit(
+#     coupling_matrix=[[0, 1, 0,0,0], [1, 0, 1,0,0], [0, 1, 0,1,0], [0, 0, 1, 0, 1], [0, 0, 0, 1, 0]],
+#     decay_list= .5*np.exp([-i for i in range(0,5)]),
+#     washout=100,
+# )
+# star = create_multiqubit(
+#     coupling_matrix=[[0, 1, 1,1,1], [1, 0, 1,1,1], [1, 1, 0,1,1], [1, 1, 1, 0, 1], [1, 1, 1, 1, 0]],
+#     decay_list=.5*np.exp([-i for i in range(0,5)]),
+#     washout=100,
+# )
+
+
 chain = create_multiqubit(
     coupling_matrix=[[0, 1, 0,0,0], [1, 0, 1,0,0], [0, 1, 0,1,0], [0, 0, 1, 0, 1], [0, 0, 0, 1, 0]],
-    decay_list= 2.7*np.exp([-i for i in range(0,5)]),
+    decay_list= 0.5*np.arange(5, dtype=float),
     washout=100,
 )
 star = create_multiqubit(
     coupling_matrix=[[0, 1, 1,1,1], [1, 0, 1,1,1], [1, 1, 0,1,1], [1, 1, 1, 0, 1], [1, 1, 1, 1, 0]],
-    decay_list=2.7*np.exp([-i for i in range(0,5)]),
+    decay_list=0.5*np.arange(5, dtype=float),
     washout=100,
 )
+
 
 
 # total_C, cap_dict = qubit.evaluate_IPC(
@@ -407,7 +421,7 @@ star = create_multiqubit(
 
 chain_C, cap_dict_chain = chain.evaluate_IPC(
         data_size=5000,
-        d_max=5,
+        d_max=4,
         tau_max=20,
         threshold=0,
 )
@@ -416,7 +430,7 @@ chain_C, cap_dict_chain = chain.evaluate_IPC(
 
 star_C, cap_dict_star = star.evaluate_IPC(
         data_size=5000,
-        d_max=5,
+        d_max=4,
         tau_max=20,
         threshold=0,
 )
