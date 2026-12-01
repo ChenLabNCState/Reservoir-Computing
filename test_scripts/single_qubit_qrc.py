@@ -1,26 +1,32 @@
 """
 Single-qubit QRC with post-selection, swept across the exceptional point (EP).
 
-Physical model (same as test_exceptional_point.py):
-    Three-level transmon {|g>, |e>, |f>}. The g/e qubit is Rabi driven at Omega and |e> leaks to |f> at rate
-    gamma, outside the qubit. Post-selecting on "never leaked" (project onto g/e and renormalize) gives
-    no-jump qubit dynamics under
+Physical model (transmon e-f manifold, as in Naghiloo et al., Nat. Phys. 15, 1232 (2019)):
+    Three-level transmon {|g>, |e>, |f>}. The qubit is the e-f manifold, Rabi driven at Omega on the e<->f
+    transition. |e> decays to |g> at rate gamma, which leaves the qubit; |g> is the absorbing sink.
+    Post-selecting on "never decayed to |g>" (project onto e/f and renormalize) gives no-jump qubit dynamics under
         H_eff = (Omega/2) sigma_x + (Delta(u)/2) sigma_z - i (gamma/2) |e><e|
-    with the EP at gamma = 2 Omega (for Delta = 0).
+    with the EP at gamma = 2 Omega (for Delta = 0). Qubit Paulis: sigma_z = |f><f| - |e><e| (+1 = |f>).
+    The qubit starts in |f>, the level without loss.
+
+    Optional GAMMA_FE: the |f> -> |e> decay of a real transmon. That jump stays INSIDE the qubit, so
+    post-selection cannot remove it; it adds a Lindblad term on top of H_eff and blurs the EP. With
+    GAMMA_FE = 0 the model is the ideal passive-PT qubit (and gives the same results as the old g/e version,
+    which was this model with the levels relabelled).
 
 Input encoding (ENCODING setting), input u in [-1, 1] held for one pulse:
     "amplitude": Rabi drive Omega(u) = Omega * (1 + INPUT_SCALE * u). Stays PT-symmetric for every u, but the
-                 EP moves with the input (gamma_EP(u) = 2 Omega(u)). Starting in |g>, H_eff only rotates about x
+                 EP moves with the input (gamma_EP(u) = 2 Omega(u)). Starting in |f>, H_eff only rotates about x
                  and weights z, so <sigma_x> stays 0: the post-selected state lives on the y-z great circle and
-                 the features are cos/sin of a single angle.
+                 the features are cos/sin of a single angle (only for GAMMA_FE = 0).
     "detuning":  Delta = INPUT_SCALE * Omega * u on sigma_z. Lifts the state off that circle (two degrees of
                  freedom), but the EP is exact only at u = 0.
 
 Post-selection:
-    After every pulse the state is projected onto g/e and renormalized. The no-jump evolution of the g/e block
-    is linear (|f> is absorbing and never feeds back), so renormalizing every pulse gives the same state as
-    renormalizing once at the end of the window, but avoids underflow: the success probability can fall to
-    ~e^{-gamma T/2} over a window of length T.
+    After every pulse the state is projected onto e/f and renormalized. |g> is absorbing (nothing re-excites
+    it), so the conditional evolution of the e/f block is linear, even with GAMMA_FE > 0. Renormalizing every
+    pulse therefore gives the same state as renormalizing once at the end of the window, but avoids underflow:
+    the success probability can fall to ~e^{-gamma T/2} over a window of length T.
 
 For each gamma: one-step-ahead Mackey-Glass prediction (NRMSE) and IPC (d_max = 4, tau_max = 20) against the
 saved target file, 3K/T noise floor. Results go to test_plots/single_qubit_qrc/.
@@ -51,10 +57,11 @@ TARGETS = os.path.join(REPO_ROOT, "ipc_targets", "ipc_targets_T5000_tau100_d5_se
 # ---------------------------------------------------------------------------------------------
 # SETTINGS
 # ---------------------------------------------------------------------------------------------
-POSTSELECT = True                             # True: renormalize onto g/e after every pulse. False: raw (unconditional)
-                                                # mesolve state, features from the unnormalized g/e block
+POSTSELECT = True                             # True: renormalize onto e/f after every pulse. False: raw (unconditional)
+                                                # mesolve state, features from the unnormalized e/f block
 OMEGA = 1.0                                     # Rabi frequency (sets the time unit)
 GAMMA_EP = 2 * OMEGA
+GAMMA_FE = 0.0                                  # |f> -> |e> decay inside the qubit (0 = ideal non-Hermitian qubit)
 GAMMA_RATIOS = [0.5, 0.75, 1.0, 1.25, 1.5]      # gamma / gamma_EP: two below, EP, two above
 ENCODING = "amplitude"                          # "amplitude" (input modulates the Rabi drive) or "detuning"
 INPUT_SCALE = 0.5                               # amplitude: Omega(u) = Omega (1 + INPUT_SCALE u); detuning: Delta = INPUT_SCALE Omega u
@@ -73,7 +80,8 @@ SURVIVAL_WINDOWS = 100                          # windows used to estimate the p
 
 OUT_DIR = os.path.join(REPO_ROOT, "test_plots",
                        ("single_qubit_qrc" if POSTSELECT else "single_qubit_qrc_raw")
-                       + ("" if PULSE_DURATION * OMEGA == 1.0 else f"_tau{PULSE_DURATION * OMEGA:g}"))
+                       + ("" if PULSE_DURATION * OMEGA == 1.0 else f"_tau{PULSE_DURATION * OMEGA:g}")
+                       + ("" if GAMMA_FE == 0 else f"_gammaFE{GAMMA_FE:g}"))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -114,9 +122,10 @@ class PostSelectedQRC(QRCTimeSeries):
 
 def create_postselected_qubit(gamma, delay=0):
     g, e, f = (qt.basis(3, i) for i in range(3))
-    sx = g * e.dag() + e * g.dag()
-    sy = -1j * g * e.dag() + 1j * e * g.dag()
-    sz = e * e.dag() - g * g.dag()          # +1 = |e>
+    # Pauli operators of the e-f qubit, |e> playing the role of the qubit's "0" and |f> of its "1"
+    sx = e * f.dag() + f * e.dag()
+    sy = -1j * e * f.dag() + 1j * f * e.dag()
+    sz = f * f.dag() - e * e.dag()          # +1 = |f>
 
     if ENCODING == "amplitude":
         H_int = 0.5 * INPUT_SCALE * OMEGA * sx      # Omega(u) = Omega (1 + INPUT_SCALE u)
@@ -129,10 +138,11 @@ def create_postselected_qubit(gamma, delay=0):
         N=3,
         H_base=0.5 * OMEGA * sx,
         H_interaction=H_int,
-        collapse_ops=[np.sqrt(gamma) * f * e.dag()],    # |e> -> |f>, out of the qubit
+        collapse_ops=[np.sqrt(gamma) * g * e.dag()]       # |e> -> |g>: leaves the qubit (removed by post-selection)
+                     + ([np.sqrt(GAMMA_FE) * e * f.dag()] if GAMMA_FE > 0 else []),  # |f> -> |e>: stays in the qubit
         measurement_ops=[sx, sy, sz],
-        initial_state=g,
-        postselect_projector=g * g.dag() + e * e.dag(),
+        initial_state=f,                                 # the qubit level without loss
+        postselect_projector=e * e.dag() + f * f.dag(),
         postselect=POSTSELECT,
         washout=WASHOUT,
         window_size=WINDOW_SIZE,
@@ -201,7 +211,8 @@ def plot_summary(results, save_path):
         ax.set_xlabel(r"$\gamma / \gamma_{\rm EP}$")
         ax.grid(alpha=0.3)
 
-    fig.suptitle(("Post-selected" if POSTSELECT else "Raw (no post-selection)") + rf" single-qubit QRC:$\Omega={OMEGA:g}$, $\tau_{{pulse}}={PULSE_DURATION:g}$, "
+    fig.suptitle(("Post-selected" if POSTSELECT else "Raw (no post-selection)")
+                 + rf" e-f qubit QRC: $\Omega={OMEGA:g}$, $\gamma_{{fe}}={GAMMA_FE:g}$, $\tau_{{pulse}}={PULSE_DURATION:g}$, "
                  rf"{ENCODING} encoding (scale {INPUT_SCALE:g}), window {WINDOW_SIZE}")
     fig.tight_layout()
     fig.savefig(save_path, dpi=150)
@@ -242,7 +253,7 @@ def main():
                             ipc_total=total, ipc_per_degree=per_degree,
                             mean_window_success_probability=survival))
 
-    settings = dict(POSTSELECT=POSTSELECT, OMEGA=OMEGA, GAMMA_EP=GAMMA_EP, ENCODING=ENCODING, INPUT_SCALE=INPUT_SCALE, PULSE_DURATION=PULSE_DURATION,
+    settings = dict(POSTSELECT=POSTSELECT, OMEGA=OMEGA, GAMMA_EP=GAMMA_EP, GAMMA_FE=GAMMA_FE, ENCODING=ENCODING, INPUT_SCALE=INPUT_SCALE, PULSE_DURATION=PULSE_DURATION,
                     WINDOW_SIZE=WINDOW_SIZE, WASHOUT=WASHOUT, D_MAX=D_MAX, TAU_MAX=TAU_MAX, MG_LENGTH=MG_LENGTH,
                     MG_DELAY=MG_DELAY, MG_RANGE=list(MG_RANGE))
     with open(os.path.join(OUT_DIR, "results.json"), "w") as f:

@@ -2,10 +2,10 @@
 Single-qubit exceptional point (EP) demo with QuTiP.
 
 Model (passive PT-symmetric qubit, cf. Naghiloo et al., Nat. Phys. 15, 1232 (2019)):
-    A three-level transmon {|g>, |e>, |f>}. The qubit |g> <-> |e> is Rabi driven
-    with Rabi frequency Omega, and |e> decays at rate gamma to |f>, which is
-    *outside* the qubit subspace. Conditioned on no decay (post-selecting on the
-    qubit subspace), the qubit evolves under the non-Hermitian Hamiltonian
+    A three-level transmon {|g>, |e>, |f>}. The qubit is the e-f manifold, Rabi
+    driven on |e> <-> |f> with Rabi frequency Omega, and |e> decays at rate gamma
+    to |g>, which is *outside* the qubit subspace. Conditioned on no decay
+    (post-selecting on the e-f subspace), the qubit evolves under the non-Hermitian Hamiltonian
 
         H_eff = (Omega/2) sigma_x - i (gamma/2) |e><e|
 
@@ -21,8 +21,10 @@ Model (passive PT-symmetric qubit, cf. Naghiloo et al., Nat. Phys. 15, 1232 (201
 
 Figure 1: eigenvalue spectrum of H_eff vs gamma/Omega + eigenvector overlap.
 Figure 2: Lindblad (mesolve) dynamics of the full 3-level system in the three
-          regimes. Row 1 is the raw (unconditional) populations; rows 2-3 are
-          post-selected by hand: rho_ps = P rho P / Tr(P rho), P = |g><g| + |e><e|.
+          regimes, starting in |f> (the qubit level without loss). Row 1 is the raw
+          (unconditional) populations; rows 2-3 are post-selected by hand:
+          rho_ps = P rho P / Tr(P rho), P = |e><e| + |f><f|.
+          Qubit Paulis act on e-f with sigma_z = |f><f| - |e><e| (+1 = |f>), as in single_qubit_qrc.py.
           mesolve itself never post-selects -- it returns the trajectory average.
 """
 
@@ -49,7 +51,7 @@ COLORS = ["tab:blue", "tab:purple", "tab:red"]
 # Effective non-Hermitian qubit Hamiltonian
 # ---------------------------------------------------------------------------
 def H_eff(gamma, Omega=OMEGA):
-    e_proj = qt.basis(2, 1) * qt.basis(2, 1).dag()  # |e><e|  (basis(2,0)=|g>, basis(2,1)=|e>)
+    e_proj = qt.basis(2, 1) * qt.basis(2, 1).dag()  # |e><e|, the lossy qubit level (basis(2,0)=|f>, basis(2,1)=|e>)
     return 0.5 * Omega * qt.sigmax() - 0.5j * gamma * e_proj
 
 # def H_eff(gamma, Omega=OMEGA):
@@ -105,21 +107,21 @@ fig1.savefig(os.path.join(SAVE_DIR, "ep_spectrum.png"), dpi=150)
 # Figure 2: dynamics from full Lindblad evolution of the 3-level system
 # ---------------------------------------------------------------------------
 g3, e3, f3 = (qt.basis(3, i) for i in range(3))
-P_g, P_e = g3 * g3.dag(), e3 * e3.dag()
-P_q = P_g + P_e  # projector onto the qubit subspace
-sx_q = g3 * e3.dag() + e3 * g3.dag()
-sy_q = -1j * g3 * e3.dag() + 1j * e3 * g3.dag()
-sz_q = e3 * e3.dag() - g3 * g3.dag()  # +1 = |e>
+P_e, P_f = e3 * e3.dag(), f3 * f3.dag()
+P_q = P_e + P_f  # projector onto the e-f qubit subspace
+sx_q = e3 * f3.dag() + f3 * e3.dag()
+sy_q = -1j * e3 * f3.dag() + 1j * f3 * e3.dag()
+sz_q = f3 * f3.dag() - e3 * e3.dag()  # +1 = |f>
 
 times = np.linspace(0, 20 / OMEGA, 1000)
-psi0 = g3  # start in |g>
+psi0 = f3  # start in |f>, the qubit level without loss
 
 fig2, axes = plt.subplots(3, 3, figsize=(15, 10), sharex=True)
 for col, ((label, gamma), c) in enumerate(zip(REGIMES.items(), COLORS)):
     H = 0.5 * OMEGA * sx_q
-    c_ops = [np.sqrt(gamma) * f3 * e3.dag()]  # |e> -> |f> leaks out of the qubit subspace
+    c_ops = [np.sqrt(gamma) * g3 * e3.dag()]  # |e> -> |g> leaks out of the qubit subspace
     res = qt.mesolve(H, psi0, times, c_ops=c_ops)  # unconditional (trajectory-averaged) rho(t)
-    pg = qt.expect(P_g, res.states)
+    pf = qt.expect(P_f, res.states)
     pe = qt.expect(P_e, res.states)
 
     # Post-selection: keep only runs that never leaked to |f>, i.e. project onto the
@@ -129,7 +131,7 @@ for col, ((label, gamma), c) in enumerate(zip(REGIMES.items(), COLORS)):
 
     # Row 0: raw populations (unnormalized)
     ax = axes[0, col]
-    ax.plot(times * OMEGA, pg, label=r"$P_g$")
+    ax.plot(times * OMEGA, pf, label=r"$P_f$")
     ax.plot(times * OMEGA, pe, label=r"$P_e$")
     ax.set_title(label, color=c)
     ax.set_ylabel("population (raw)")
@@ -164,7 +166,7 @@ for ax in axes.flat:
 for r in range(3):
     axes[r, 0].legend(fontsize=8, loc="center right")
 
-fig2.suptitle(r"Qubit dynamics across the EP (start in $|g\rangle$, $\Omega=1$). "
+fig2.suptitle(r"e-f qubit dynamics across the EP ($|e\rangle \to |g\rangle$ loss, start in $|f\rangle$, $\Omega=1$)" "\n"
               "Below: oscillations at Re($\\lambda$).  At EP: no oscillation, algebraic approach.  "
               "Above: overdamped relaxation to the slow eigenmode.")
 fig2.tight_layout()
